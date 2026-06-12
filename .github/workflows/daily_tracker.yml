@@ -1,0 +1,88 @@
+name: Daily Asset Tracker Refresh
+
+on:
+  schedule:
+    # 21:30 UTC weekdays = 5:30pm ET (after US market close)
+    - cron: '30 21 * * 1-5'
+    # Also run Saturday for weekly summary
+    - cron: '0 10 * * 6'
+  workflow_dispatch:
+    inputs:
+      force_refresh:
+        description: 'Force full data refresh'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # needed to commit the generated Excel back to the repo
+
+jobs:
+  refresh:
+    name: Fetch market data & build Excel
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: claude/global-asset-tracker-yf02mc
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create data directory
+        run: mkdir -p data
+
+      - name: Run asset tracker
+        id: tracker
+        run: |
+          python3 main.py 2>&1 | tee run_log.txt
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+        env:
+          PYTHONUNBUFFERED: "1"
+
+      - name: Upload Excel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-tracker-${{ github.run_id }}
+          path: data/asset_tracker.xlsx
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Upload run log
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-log-${{ github.run_id }}
+          path: run_log.txt
+          retention-days: 30
+
+      - name: Commit updated Excel to repo
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/asset_tracker.xlsx
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            STAMP=$(date -u +"%Y-%m-%d %H:%M UTC")
+            git commit -m "chore: refresh asset tracker data [${STAMP}]"
+            git push origin claude/global-asset-tracker-yf02mc
+          fi
+
+      - name: Report status
+        if: always()
+        run: |
+          if [ -f data/asset_tracker.xlsx ]; then
+            SIZE=$(du -sh data/asset_tracker.xlsx | cut -f1)
+            echo "Excel generated: $SIZE"
+          else
+            echo "ERROR: Excel file not generated"
+            exit 1
+          fi
