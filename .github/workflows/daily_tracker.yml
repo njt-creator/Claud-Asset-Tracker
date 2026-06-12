@@ -14,7 +14,7 @@ on:
         default: true
 
 permissions:
-  contents: write   # needed to commit the generated Excel back to the repo
+  contents: write
 
 jobs:
   refresh:
@@ -26,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: claude/global-asset-tracker-yf02mc
+          ref: main
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -44,7 +44,6 @@ jobs:
         id: tracker
         run: |
           python3 main.py 2>&1 | tee run_log.txt
-          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
         env:
           PYTHONUNBUFFERED: "1"
 
@@ -73,7 +72,7 @@ jobs:
           else
             STAMP=$(date -u +"%Y-%m-%d %H:%M UTC")
             git commit -m "chore: refresh asset tracker data [${STAMP}]"
-            git push origin claude/global-asset-tracker-yf02mc
+            git push origin main
           fi
 
       - name: Report status
