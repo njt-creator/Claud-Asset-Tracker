@@ -16,6 +16,8 @@ import pandas as pd
 from config import (
     US_STOCKS, GLOBAL_STOCKS, CRYPTO_ASSETS, COMMODITIES, INDICES,
     VOL_WINDOWS, TROY_OZ_PER_TONNE, OUTPUT_PATH, STABLECOINS,
+    HOLDINGS_PATH, RISK_FREE_RATE, VAR_CONFIDENCE_LEVELS,
+    REBALANCE_BAND_PCT, MAX_SINGLE_WEIGHT,
 )
 from fetcher import (
     fetch_yf_batch, fetch_crypto_market, fetch_crypto_history,
@@ -23,6 +25,10 @@ from fetcher import (
 )
 from metrics import calc_asset_metrics, build_vol_history_series
 from excel_writer import WorkbookBuilder
+import portfolio
+import risk as risk_mod
+import optimizer
+import stress
 
 warnings.filterwarnings("ignore")
 logging.basicConfig(
@@ -52,10 +58,13 @@ def _fmt_ts(ts):
 # Main data assembly
 # ============================================================
 
-def build_asset_rows(run_ts: datetime) -> tuple[list[dict], dict, dict, list[str]]:
+def build_asset_rows(run_ts: datetime) -> tuple[list[dict], dict, dict, list[str], dict, dict, dict]:
     """
     Fetch all data, compute metrics, return:
-      (rows, worm_data, daily_close_dict, errors)
+      (df, worm_data, daily_close_dict, errors, asset_count, yf_data, cg_data)
+    yf_data/cg_data are returned so the portfolio module can reuse already-
+    fetched prices/history instead of re-fetching tickers held in both the
+    universe and the user's portfolio.
     """
     rows   = []
     errors = []
@@ -302,7 +311,92 @@ def build_asset_rows(run_ts: datetime) -> tuple[list[dict], dict, dict, list[str
         "indices":      sum(1 for r in rows if r["category"] in ("Index","Index ETF","Volatility Index")),
     }
 
-    return df, worm_data, daily_close_dict, errors, asset_count
+    return df, worm_data, daily_close_dict, errors, asset_count, yf_data, cg_data
+
+
+# ============================================================
+# Portfolio: holdings, risk, optimization, stress test
+# ============================================================
+
+def build_portfolio_report(yf_data: dict, cg_data: dict, errors: list) -> dict:
+    """
+    Load holdings.csv (if present) and compute the full portfolio report:
+    positions/P&L, risk analytics, mean-variance optimization, and
+    historical stress tests. Returns {} if no holdings file exists so the
+    daily market-data tracker keeps working with zero portfolio setup.
+    """
+    holdings = portfolio.load_holdings(HOLDINGS_PATH)
+    if not holdings:
+        log.info("=== No holdings.csv found — skipping portfolio sheets ===")
+        return {}
+
+    log.info("=== Pricing %d portfolio holding(s) ===", len(holdings))
+    try:
+        enriched = portfolio.price_holdings(holdings, yf_cache=yf_data, cg_cache=cg_data)
+    except Exception as e:
+        log.error("Portfolio pricing failed: %s", e)
+        errors.append(f"Portfolio pricing error: {e}")
+        return {}
+
+    enriched, totals = portfolio.summarize_portfolio(enriched)
+    holdings_by_ticker = {h["ticker"]: h for h in enriched}
+    current_weights = {h["ticker"]: (h.get("weight_pct") or 0.0) / 100 for h in enriched}
+
+    log.info("=== Building returns matrix for risk/optimization ===")
+    returns = portfolio.build_returns_matrix(enriched)
+    if returns.empty:
+        log.warning("Insufficient overlapping price history for risk/optimization")
+        errors.append("Portfolio: insufficient overlapping price history for risk analytics")
+
+    log.info("=== Computing portfolio risk analytics ===")
+    try:
+        report = risk_mod.compute_portfolio_risk(enriched, returns, VAR_CONFIDENCE_LEVELS)
+    except Exception as e:
+        log.error("Portfolio risk calc failed: %s", e)
+        errors.append(f"Portfolio risk error: {e}")
+        report = {}
+
+    opt_results, frontier, trades = {}, [], {}
+    if returns.shape[1] >= 2:
+        log.info("=== Running mean-variance optimization ===")
+        try:
+            opt_results = {
+                "Min Volatility": optimizer.min_volatility(returns, max_weight=MAX_SINGLE_WEIGHT),
+                "Max Sharpe":     optimizer.max_sharpe(returns, risk_free_rate=RISK_FREE_RATE,
+                                                        max_weight=MAX_SINGLE_WEIGHT),
+                "Risk Parity":    optimizer.risk_parity(returns),
+            }
+            opt_results = {k: v for k, v in opt_results.items() if v}
+            frontier = optimizer.efficient_frontier(returns, max_weight=MAX_SINGLE_WEIGHT)
+            for method, target_w in opt_results.items():
+                trades[method] = optimizer.rebalance_trades(
+                    current_weights, target_w, holdings_by_ticker,
+                    totals.get("total_market_value", 0.0), band_pct=REBALANCE_BAND_PCT,
+                )
+        except Exception as e:
+            log.error("Portfolio optimization failed: %s", e)
+            errors.append(f"Portfolio optimization error: {e}")
+    else:
+        log.info("  Fewer than 2 priced assets with history — skipping optimization")
+
+    log.info("=== Running historical stress scenarios ===")
+    try:
+        scenario_results = stress.all_historical_scenarios(enriched)
+    except Exception as e:
+        log.error("Stress test failed: %s", e)
+        errors.append(f"Stress test error: {e}")
+        scenario_results = []
+
+    return {
+        "enriched_holdings": enriched,
+        "totals": totals,
+        "current_weights": current_weights,
+        "risk_report": report,
+        "opt_results": opt_results,
+        "frontier": frontier,
+        "trades": trades,
+        "scenario_results": scenario_results,
+    }
 
 
 # ============================================================
@@ -315,7 +409,7 @@ def main():
     log.info("GLOBAL ASSET TRACKER  —  %s", run_ts.strftime("%Y-%m-%d %H:%M UTC"))
     log.info("=================================================")
 
-    df, worm_data, daily_close_dict, errors, asset_count = build_asset_rows(run_ts)
+    df, worm_data, daily_close_dict, errors, asset_count, yf_data, cg_data = build_asset_rows(run_ts)
 
     log.info("=== Building Excel workbook ===")
     log.info("  Total assets: %d", len(df))
@@ -341,8 +435,22 @@ def main():
     wb.write_vol_worm(bench_worm, bench_close)
     log.info("  ✓ Vol Worm sheet")
 
+    port = build_portfolio_report(yf_data, cg_data, errors)
+
     wb.write_metadata(run_ts, asset_count, errors)
     log.info("  ✓ Metadata sheet")
+
+    if port:
+        wb.write_portfolio_holdings(port["enriched_holdings"], port["totals"])
+        log.info("  ✓ Portfolio Holdings sheet")
+        wb.write_portfolio_risk(port["risk_report"], port["totals"].get("total_market_value", 0.0),
+                                 RISK_FREE_RATE)
+        log.info("  ✓ Portfolio Risk sheet")
+        wb.write_optimization(port["current_weights"], port["opt_results"],
+                               port["frontier"], port["trades"])
+        log.info("  ✓ Optimization sheet")
+        wb.write_stress_test(port["scenario_results"])
+        log.info("  ✓ Stress Test sheet")
 
     wb.save()
     log.info("=================================================")
