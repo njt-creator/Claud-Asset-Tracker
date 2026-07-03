@@ -269,3 +269,20 @@ MAX_DATA_AGE_HOURS = 26  # flag as stale if older than this
 # ---------------------------------------------------------------------------
 OUTPUT_PATH = "data/asset_tracker.xlsx"
 CACHE_PATH  = "data/cache"
+
+# ---------------------------------------------------------------------------
+# Portfolio module (holdings, risk, optimization, stress testing)
+# ---------------------------------------------------------------------------
+HOLDINGS_PATH = "holdings.csv"
+
+# Annualized risk-free rate assumption for Sharpe ratio / optimization
+RISK_FREE_RATE = 0.045
+
+# Confidence levels for Value-at-Risk / CVaR reporting
+VAR_CONFIDENCE_LEVELS = (0.95, 0.99)
+
+# Minimum weight drift (percentage points) before a rebalance trade is suggested
+REBALANCE_BAND_PCT = 2.0
+
+# Long-only optimization: max weight allowed in any single holding
+MAX_SINGLE_WEIGHT = 0.40

@@ -1,11 +1,15 @@
 """
-Excel workbook builder.  Six sheets:
+Excel workbook builder.  Ten sheets:
   1. Global Assets      - ranked by market cap, all metrics
   2. Drawdown Detail    - drawdown drill-down
   3. Volatility Profile - HV at all windows + term structure
   4. 200W MA Monitor    - alert sheet for 200W MA entries
   5. Vol Worm Charts    - embedded HV-history charts for benchmark assets
   6. Metadata           - data sources, methodology, timestamps
+  7. Portfolio Holdings - your positions: value, weight, P&L
+  8. Portfolio Risk     - volatility, VaR/CVaR, concentration, correlation
+  9. Optimization       - mean-variance target weights + rebalance trades
+ 10. Stress Test        - historical scenario replay + custom shocks
 """
 import os
 import numpy as np
@@ -719,6 +723,412 @@ class WorkbookBuilder:
             for j, err in enumerate(errors, start=1):
                 ws.write(err_row + j, 0, str(j), self.fmt["text"])
                 ws.write(err_row + j, 1, str(err), self.fmt["alert_red"])
+
+    # ------------------------------------------------------------------
+    # Sheet 7: Portfolio Holdings
+    # ------------------------------------------------------------------
+    def write_portfolio_holdings(self, enriched_holdings: list, totals: dict):
+        ws = self.wb.add_worksheet("Portfolio Holdings")
+        ws.freeze_panes(2, 2)
+        ws.set_zoom(90)
+        total_mv = totals.get("total_market_value", 0) or 0
+        ws.merge_range("A1:L1",
+            f"PORTFOLIO HOLDINGS — Total Value: ${total_mv:,.2f}  |  "
+            f"Updated: {self.ts.strftime('%Y-%m-%d %H:%M UTC')}",
+            self.fmt["title"])
+        ws.set_row(0, 22)
+
+        COLS = [
+            ("Ticker",        "ticker",              10),
+            ("Name",          "name",                24),
+            ("Asset Type",    "asset_type",           12),
+            ("Quantity",      "quantity",             12),
+            ("Price (USD)",   "price",                13),
+            ("Market Value",  "market_value",         15),
+            ("Weight %",      "weight_pct",           10),
+            ("Cost Basis",    "cost_basis_total",     14),
+            ("Unrlzd P&L $",  "unrealized_pnl",       14),
+            ("Unrlzd P&L %",  "unrealized_pnl_pct",   12),
+            ("Purchase Date", "purchase_date",        13),
+            ("Quality",       "quality",              12),
+        ]
+        self._write_headers(ws, 1, [c[0] for c in COLS])
+        for c, (_, _, w) in enumerate(COLS):
+            ws.set_column(c, c, w)
+
+        def _wpct(h):
+            v = h.get("weight_pct")
+            return v if v is not None and not np.isnan(v) else -1
+
+        row = 2
+        for h in sorted(enriched_holdings, key=_wpct, reverse=True):
+            for c, (_, key, _) in enumerate(COLS):
+                val = h.get(key)
+                if key == "asset_type":
+                    ws.write(row, c, str(val).title(), self.fmt["text"])
+                elif key == "quantity":
+                    ws.write_number(row, c, float(val), self.fmt["number"])
+                elif key in ("price", "market_value", "cost_basis_total"):
+                    if val is None or (isinstance(val, float) and np.isnan(val)):
+                        ws.write(row, c, "—", self.fmt["grey"])
+                    else:
+                        ws.write_number(row, c, float(val), self.fmt["usd_large"])
+                elif key == "weight_pct":
+                    if val is None or np.isnan(val):
+                        ws.write(row, c, "—", self.fmt["grey"])
+                    else:
+                        ws.write_number(row, c, round(float(val), 2), self.fmt["pct_plain"])
+                elif key in ("unrealized_pnl", "unrealized_pnl_pct"):
+                    if val is None or np.isnan(val):
+                        ws.write(row, c, "—", self.fmt["grey"])
+                    else:
+                        fmt = self.fmt["alert_green"] if val >= 0 else self.fmt["alert_red"]
+                        ws.write_number(row, c, round(float(val), 2), fmt)
+                elif key == "purchase_date":
+                    ws.write(row, c, val or "—", self.fmt["text"])
+                elif key == "quality":
+                    qfmt = self.fmt["alert_red"] if val not in ("OK", "STABLECOIN") else self.fmt["text"]
+                    ws.write(row, c, val or "?", qfmt)
+                else:
+                    ws.write(row, c, val if val is not None else "—", self.fmt["text"])
+            row += 1
+
+        # Totals row
+        ws.merge_range(row, 0, row, 2, "TOTAL", self.fmt["text_bold"])
+        ws.write_number(row, 5, total_mv, self.fmt["usd_large"])
+        ws.write_number(row, 6, 100.0, self.fmt["pct_plain"])
+        cb = totals.get("total_cost_basis", np.nan)
+        if not np.isnan(cb):
+            ws.write_number(row, 7, cb, self.fmt["usd_large"])
+        pnl = totals.get("total_unrealized_pnl", np.nan)
+        if not np.isnan(pnl):
+            ws.write_number(row, 8, pnl, self.fmt["alert_green"] if pnl >= 0 else self.fmt["alert_red"])
+        pnl_pct = totals.get("total_unrealized_pnl_pct", np.nan)
+        if not np.isnan(pnl_pct):
+            ws.write_number(row, 9, pnl_pct, self.fmt["alert_green"] if pnl_pct >= 0 else self.fmt["alert_red"])
+
+        ws.write(row + 2, 0,
+            "Weight % = position market value ÷ total portfolio market value. Unrealized P&L requires "
+            "cost_basis_per_unit in holdings.csv. Cash positions carry no price/volatility risk. "
+            "Edit holdings.csv and re-run main.py to update.",
+            self.fmt["note"])
+
+    # ------------------------------------------------------------------
+    # Sheet 8: Portfolio Risk
+    # ------------------------------------------------------------------
+    def write_portfolio_risk(self, risk_report: dict, total_market_value: float,
+                              risk_free_rate: float = 0.045):
+        ws = self.wb.add_worksheet("Portfolio Risk")
+        ws.set_zoom(90)
+        ws.set_column(0, 0, 28)
+        ws.set_column(1, 10, 14)
+        ws.merge_range("A1:K1",
+            "PORTFOLIO RISK ANALYTICS — Volatility, VaR/CVaR, Concentration, Correlation",
+            self.fmt["title"])
+        ws.set_row(0, 22)
+
+        row = 2
+        ws.merge_range(row, 0, row, 1, "SUMMARY", self.fmt["subheader"])
+        row += 1
+
+        vol   = risk_report.get("portfolio_vol_annual", np.nan)
+        ret   = risk_report.get("portfolio_return_annual", np.nan)
+        sharpe = ((ret - risk_free_rate) / vol
+                  if vol and not np.isnan(vol) and not np.isnan(ret) else np.nan)
+        hhi   = risk_report.get("hhi", np.nan)
+        top5  = risk_report.get("top5_concentration", np.nan)
+        n_days = risk_report.get("returns_history_days", 0)
+        start  = risk_report.get("returns_start")
+        end    = risk_report.get("returns_end")
+        window_str = (f"{start.date()} to {end.date()} ({n_days} trading days)"
+                      if start is not None and end is not None else "Insufficient history")
+
+        summary_rows = [
+            ("Annualized Portfolio Volatility", f"{vol:.2f}%" if not np.isnan(vol) else "—"),
+            ("Annualized Portfolio Return (historical)", f"{ret:.2f}%" if not np.isnan(ret) else "—"),
+            (f"Sharpe Ratio (rf={risk_free_rate*100:.1f}%)", f"{sharpe:.2f}" if not np.isnan(sharpe) else "—"),
+            ("Concentration (HHI, 0-10000)", f"{hhi:.0f}" if not np.isnan(hhi) else "—"),
+            ("Top 5 Holdings Weight %", f"{top5:.2f}%" if not np.isnan(top5) else "—"),
+            ("Returns History Window", window_str),
+        ]
+        for label, val in summary_rows:
+            ws.write(row, 0, label, self.fmt["text_bold"])
+            ws.write(row, 1, val, self.fmt["text"])
+            row += 1
+
+        row += 1
+        ws.merge_range(row, 0, row, 5, "VALUE-AT-RISK / EXPECTED SHORTFALL", self.fmt["subheader"])
+        row += 1
+        var_headers = ["Confidence", "Param. VaR 1D %", "Param. VaR 21D %",
+                       "Hist. VaR 1D %", "Hist. CVaR 1D %", "1D VaR ($)"]
+        for c, h in enumerate(var_headers):
+            ws.write(row, c, h, self.fmt["header"])
+        row += 1
+        for cl, vals in risk_report.get("var_table", {}).items():
+            ws.write(row, 0, f"{cl*100:.0f}%", self.fmt["text_bold"])
+            for c, key in enumerate(["param_var_1d", "param_var_21d", "hist_var_1d", "hist_cvar_1d"], start=1):
+                v = vals.get(key, np.nan)
+                if np.isnan(v):
+                    ws.write(row, c, "—", self.fmt["grey"])
+                else:
+                    fmt = (self.fmt["alert_red"] if v > 5 else
+                           self.fmt["alert_yellow"] if v > 2 else self.fmt["text"])
+                    ws.write_number(row, c, round(v, 3), fmt)
+            var1d = vals.get("hist_var_1d", np.nan)
+            if not np.isnan(var1d) and total_market_value:
+                ws.write_number(row, 5, round(var1d / 100 * total_market_value, 2), self.fmt["usd_large"])
+            else:
+                ws.write(row, 5, "—", self.fmt["grey"])
+            row += 1
+
+        row += 1
+        ws.merge_range(row, 0, row, 1, "EXPOSURE BY ASSET TYPE", self.fmt["subheader"])
+        row += 1
+        ws.write(row, 0, "Asset Type", self.fmt["header"])
+        ws.write(row, 1, "Weight %", self.fmt["header"])
+        row += 1
+        for atype, w in sorted(risk_report.get("exposure_by_type", {}).items(), key=lambda x: -x[1]):
+            ws.write(row, 0, str(atype).title(), self.fmt["text"])
+            ws.write_number(row, 1, round(w, 2), self.fmt["pct_plain"])
+            row += 1
+
+        row += 1
+        ws.merge_range(row, 0, row, 1, "RISK CONTRIBUTION BY HOLDING (% of portfolio volatility)", self.fmt["subheader"])
+        row += 1
+        ws.write(row, 0, "Ticker", self.fmt["header"])
+        ws.write(row, 1, "Risk Contribution %", self.fmt["header"])
+        row += 1
+        for t, v in sorted(risk_report.get("risk_contribution", {}).items(), key=lambda x: -x[1]):
+            ws.write(row, 0, t, self.fmt["text_bold"])
+            fmt = (self.fmt["alert_red"] if v > 40 else
+                   self.fmt["alert_yellow"] if v > 20 else self.fmt["text"])
+            ws.write_number(row, 1, round(v, 2), fmt)
+            row += 1
+
+        corr = risk_report.get("correlation", pd.DataFrame())
+        if not corr.empty:
+            row += 2
+            ws.merge_range(row, 0, row, min(len(corr.columns), 10), "CORRELATION MATRIX (daily returns)",
+                           self.fmt["subheader"])
+            row += 1
+            ws.write(row, 0, "", self.fmt["header"])
+            for c, t in enumerate(corr.columns, start=1):
+                ws.write(row, c, t, self.fmt["header"])
+            row += 1
+            data_start = row
+            for t in corr.index:
+                ws.write(row, 0, t, self.fmt["text_bold"])
+                for c, t2 in enumerate(corr.columns, start=1):
+                    ws.write_number(row, c, round(float(corr.loc[t, t2]), 2), self.fmt["number"])
+                row += 1
+            data_end = row - 1
+            ws.conditional_format(data_start, 1, data_end, len(corr.columns), {
+                "type": "3_color_scale",
+                "min_color": "#D32F2F", "mid_color": "#FFFFFF", "max_color": "#1565C0",
+                "min_value": -1, "mid_value": 0, "max_value": 1,
+                "min_type": "num", "mid_type": "num", "max_type": "num",
+            })
+            row = data_end + 1
+
+        ws.write(row + 2, 0,
+            "VaR/CVaR shown at 95%/99% confidence over a 1-day (and 21-day, parametric only) horizon. "
+            "Parametric VaR assumes normally distributed returns and understates tail risk for fat-tailed "
+            "assets like crypto; Historical VaR/CVaR use the empirical distribution of actual portfolio "
+            "returns instead. Risk Contribution shows each holding's share of total portfolio variance — "
+            "it can exceed its capital weight when the asset is volatile or poorly diversified against "
+            "the rest of the book. This is NOT financial advice.",
+            self.fmt["note"])
+
+    # ------------------------------------------------------------------
+    # Sheet 9: Optimization
+    # ------------------------------------------------------------------
+    def write_optimization(self, current_weights: dict, opt_results: dict,
+                            frontier: list, trades: dict):
+        """
+        current_weights: {ticker: fractional weight}
+        opt_results:      {method_label: {ticker: fractional weight}}
+        frontier:          [{"target_return":.., "volatility":.., "weights":{...}}, ...]
+        trades:            {method_label: [trade dicts from optimizer.rebalance_trades]}
+        """
+        ws = self.wb.add_worksheet("Optimization")
+        ws.set_zoom(90)
+        ws.merge_range(0, 0, 0, 3 + max(len(opt_results), 1),
+            "PORTFOLIO OPTIMIZATION — Mean-Variance Target Weights vs. Current",
+            self.fmt["title"])
+        ws.set_row(0, 22)
+
+        row = 2
+        headers = ["Ticker", "Current Weight %"] + [f"{m} %" for m in opt_results]
+        for c, h in enumerate(headers):
+            ws.write(row, c, h, self.fmt["header"])
+        ws.set_column(0, 0, 12)
+        ws.set_column(1, max(len(headers) - 1, 1), 18)
+        row += 1
+
+        all_tickers = set(current_weights)
+        for w in opt_results.values():
+            all_tickers |= set(w)
+
+        for t in sorted(all_tickers):
+            ws.write(row, 0, t, self.fmt["text_bold"])
+            ws.write_number(row, 1, round(current_weights.get(t, 0.0) * 100, 2), self.fmt["pct_plain"])
+            for c, m in enumerate(opt_results, start=2):
+                ws.write_number(row, c, round(opt_results[m].get(t, 0.0) * 100, 2), self.fmt["pct_plain"])
+            row += 1
+
+        if frontier:
+            row += 2
+            ws.merge_range(row, 0, row, 2, "EFFICIENT FRONTIER", self.fmt["subheader"])
+            row += 1
+            ws.write(row, 0, "Volatility %", self.fmt["header"])
+            ws.write(row, 1, "Expected Return %", self.fmt["header"])
+            row += 1
+            frontier_start = row
+            for pt in frontier:
+                ws.write_number(row, 0, round(pt["volatility"] * 100, 3), self.fmt["number"])
+                ws.write_number(row, 1, round(pt["target_return"] * 100, 3), self.fmt["number"])
+                row += 1
+            frontier_end = row - 1
+
+            chart = self.wb.add_chart({"type": "scatter", "subtype": "smooth"})
+            chart.set_title({"name": "Efficient Frontier"})
+            chart.set_x_axis({"name": "Annualized Volatility (%)"})
+            chart.set_y_axis({"name": "Annualized Expected Return (%)"})
+            chart.set_size({"width": 560, "height": 320})
+            chart.add_series({
+                "name":       "Efficient Frontier",
+                "categories": ["Optimization", frontier_start, 0, frontier_end, 0],
+                "values":     ["Optimization", frontier_start, 1, frontier_end, 1],
+                "marker":     {"type": "circle", "size": 5},
+                "line":       {"color": "#1565C0", "width": 1.5},
+            })
+            ws.insert_chart(row + 1, 0, chart)
+            row += 18
+
+        for method, trade_list in trades.items():
+            row += 2
+            ws.merge_range(row, 0, row, 6, f"REBALANCE TRADES — Target: {method}", self.fmt["subheader"])
+            row += 1
+            th = ["Ticker", "Action", "Current %", "Target %", "Drift pp", "$ Amount", "Shares"]
+            for c, h in enumerate(th):
+                ws.write(row, c, h, self.fmt["header"])
+            row += 1
+            if not trade_list:
+                ws.write(row, 0, "No trades needed (within rebalance band)", self.fmt["grey"])
+                row += 1
+            for tr in trade_list:
+                ws.write(row, 0, tr["ticker"], self.fmt["text_bold"])
+                afmt = self.fmt["alert_green"] if tr["action"] == "BUY" else self.fmt["alert_red"]
+                ws.write(row, 1, tr["action"], afmt)
+                ws.write_number(row, 2, round(tr["current_weight_pct"], 2), self.fmt["pct_plain"])
+                ws.write_number(row, 3, round(tr["target_weight_pct"], 2), self.fmt["pct_plain"])
+                ws.write_number(row, 4, round(tr["drift_pct"], 2), self.fmt["pct_plain"])
+                ws.write_number(row, 5, round(tr["dollar_amount"], 2), self.fmt["usd_large"])
+                shares = tr.get("shares", np.nan)
+                if shares is None or (isinstance(shares, float) and np.isnan(shares)):
+                    ws.write(row, 6, "—", self.fmt["grey"])
+                else:
+                    ws.write_number(row, 6, round(shares, 4), self.fmt["number"])
+                row += 1
+
+        ws.write(row + 2, 0,
+            "Min Volatility = lowest-risk long-only portfolio. Max Sharpe = best risk-adjusted return. "
+            "Risk Parity = every holding contributes equal risk. Efficient Frontier points trace the "
+            "target-return sweep. All expected returns are historical averages, NOT forecasts — past "
+            "performance does not guarantee future results. Rebalance trades ignore drift smaller than "
+            "the configured band (REBALANCE_BAND_PCT) to avoid unnecessary turnover. NOT financial advice.",
+            self.fmt["note"])
+
+    # ------------------------------------------------------------------
+    # Sheet 10: Stress Test
+    # ------------------------------------------------------------------
+    def write_stress_test(self, scenario_results: list, custom_result: dict = None):
+        ws = self.wb.add_worksheet("Stress Test")
+        ws.set_zoom(90)
+        ws.merge_range(0, 0, 0, 6,
+            "STRESS TEST — Historical Scenario Replay (using each holding's own price history)",
+            self.fmt["title"])
+        ws.set_row(0, 22)
+
+        row = 2
+        headers = ["Scenario", "Window", "Coverage %", "Total Impact ($)", "Total Impact (%)"]
+        for c, h in enumerate(headers):
+            ws.write(row, c, h, self.fmt["header"])
+        ws.set_column(0, 0, 30)
+        ws.set_column(1, 1, 24)
+        ws.set_column(2, 4, 16)
+        row += 1
+        summary_start = row
+        for s in scenario_results:
+            ws.write(row, 0, s["scenario"], self.fmt["text_bold"])
+            ws.write(row, 1, f"{s['window'][0]} to {s['window'][1]}", self.fmt["text"])
+            cov = s.get("coverage_pct", np.nan)
+            ws.write(row, 2, "—" if np.isnan(cov) else round(cov, 1),
+                     self.fmt["grey"] if np.isnan(cov) else self.fmt["text"])
+            impact_usd = s.get("total_impact_usd", np.nan)
+            impact_pct = s.get("total_impact_pct", np.nan)
+            fmt_usd = self.fmt["alert_red"] if not np.isnan(impact_usd) and impact_usd < 0 else self.fmt["text"]
+            fmt_pct = self.fmt["alert_red"] if not np.isnan(impact_pct) and impact_pct < 0 else self.fmt["text"]
+            ws.write(row, 3, "—" if np.isnan(impact_usd) else round(impact_usd, 2), fmt_usd)
+            ws.write(row, 4, "—" if np.isnan(impact_pct) else round(impact_pct, 2), fmt_pct)
+            row += 1
+        summary_end = row - 1
+
+        if scenario_results:
+            chart = self.wb.add_chart({"type": "bar"})
+            chart.set_title({"name": "Portfolio Impact by Historical Scenario (%)"})
+            chart.set_size({"width": 560, "height": 300})
+            chart.add_series({
+                "name":       "Total Impact %",
+                "categories": ["Stress Test", summary_start, 0, summary_end, 0],
+                "values":     ["Stress Test", summary_start, 4, summary_end, 4],
+                "fill":       {"color": "#D32F2F"},
+            })
+            ws.insert_chart(row + 1, 0, chart)
+            row += 18
+
+        for s in scenario_results:
+            row += 2
+            ws.merge_range(row, 0, row, 3, f"DETAIL — {s['scenario']}", self.fmt["subheader"])
+            row += 1
+            for c, h in enumerate(["Ticker", "Return %", "Impact ($)", "Covered"]):
+                ws.write(row, c, h, self.fmt["header"])
+            row += 1
+            for ticker, d in s.get("per_asset", {}).items():
+                ws.write(row, 0, ticker, self.fmt["text_bold"])
+                if not d.get("covered", False):
+                    ws.write(row, 1, "—", self.fmt["grey"])
+                    ws.write(row, 2, "—", self.fmt["grey"])
+                    ws.write(row, 3, "No history for window", self.fmt["grey"])
+                else:
+                    ret, imp = d.get("return_pct", np.nan), d.get("impact_usd", np.nan)
+                    fmt = self.fmt["alert_red"] if ret < 0 else self.fmt["alert_green"]
+                    ws.write_number(row, 1, round(ret, 2), fmt)
+                    ws.write_number(row, 2, round(imp, 2), fmt)
+                    ws.write(row, 3, "Yes", self.fmt["text"])
+                row += 1
+
+        if custom_result:
+            row += 2
+            ws.merge_range(row, 0, row, 3, "CUSTOM SHOCK SCENARIO", self.fmt["subheader"])
+            row += 1
+            shocks_str = ", ".join(f"{k}: {v:+.0f}%" for k, v in custom_result.get("shocks", {}).items())
+            ws.write(row, 0, "Shocks applied:", self.fmt["text_bold"])
+            ws.merge_range(row, 1, row, 4, shocks_str, self.fmt["text"])
+            row += 1
+            ws.write(row, 0, "Total Impact ($)", self.fmt["text_bold"])
+            ws.write_number(row, 1, round(custom_result.get("total_impact_usd", 0), 2), self.fmt["alert_red"])
+            row += 1
+            ws.write(row, 0, "Total Impact (%)", self.fmt["text_bold"])
+            ws.write_number(row, 1, round(custom_result.get("total_impact_pct", 0), 2), self.fmt["alert_red"])
+            row += 1
+
+        ws.write(row + 2, 0,
+            "Historical scenarios replay each holding's own actual price return over the stated window — "
+            "no assumed shock magnitudes. Coverage % = share of portfolio value with price history "
+            "covering the full window (e.g. crypto predates 2008 exchanges and is excluded from that "
+            "scenario). Past performance does not guarantee future results. NOT financial advice.",
+            self.fmt["note"])
 
     # ------------------------------------------------------------------
     # Close
